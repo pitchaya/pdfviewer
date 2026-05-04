@@ -1,21 +1,47 @@
 use eframe::egui;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 const ZOOM_STEP: f32 = 0.15;
+const SCROLL_ZOOM_FACTOR: f32 = 0.001;
 const PAN_STEP: f32 = 50.0;
 const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 10.0;
-const BASE_DPI: f32 = 150.0;
+const MAX_ZOOM: f32 = 20.0;
 const DIR_SCAN_INTERVAL_MS: u128 = 2000;
 const FILE_CHECK_INTERVAL_MS: u128 = 1000;
+const MAX_CACHE_ENTRIES: usize = 30;
+const ZOOM_DEBOUNCE_MS: u128 = 120;
+
+enum Source {
+    Directory(PathBuf),
+    Files(Vec<PathBuf>),
+}
 
 fn main() -> eframe::Result<()> {
-    let dir = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().expect("cannot determine current directory"));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    let source = if args.is_empty() {
+        Source::Directory(std::env::current_dir().expect("cannot determine current directory"))
+    } else if args.len() == 1 && PathBuf::from(&args[0]).is_dir() {
+        Source::Directory(PathBuf::from(&args[0]))
+    } else {
+        let files: Vec<PathBuf> = args
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.to_ascii_lowercase() == "pdf")
+            })
+            .filter(|p| p.exists())
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        if files.is_empty() {
+            Source::Directory(std::env::current_dir().expect("cannot determine current directory"))
+        } else {
+            Source::Files(files)
+        }
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -27,33 +53,133 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "PDF Viewer",
         options,
-        Box::new(move |cc| Ok(Box::new(PdfViewerApp::new(dir, cc)))),
+        Box::new(move |cc| Ok(Box::new(PdfViewerApp::new(source, cc)))),
     )
 }
 
+#[derive(Hash, Eq, PartialEq, Clone)]
+struct CacheKey {
+    path: PathBuf,
+    page: usize,
+    scale_millths: i32,
+}
+
+impl CacheKey {
+    fn new(path: &Path, page: usize, scale: f32) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            page,
+            scale_millths: (scale * 1000.0).round() as i32,
+        }
+    }
+}
+
+struct RenderCache {
+    images: HashMap<CacheKey, egui::ColorImage>,
+    order: VecDeque<CacheKey>,
+}
+
+impl RenderCache {
+    fn new() -> Self {
+        Self {
+            images: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &CacheKey) -> Option<&egui::ColorImage> {
+        if self.images.contains_key(key) {
+            self.order.retain(|k| k != key);
+            self.order.push_back(key.clone());
+            self.images.get(key)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: CacheKey, image: egui::ColorImage) {
+        if self.images.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        }
+        self.order.push_back(key.clone());
+        self.images.insert(key, image);
+        while self.images.len() > MAX_CACHE_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.images.remove(&old);
+            }
+        }
+    }
+
+    fn invalidate_path(&mut self, path: &Path) {
+        self.order.retain(|k| k.path != path);
+        self.images.retain(|k, _| k.path != path);
+    }
+}
+
+struct PageInfo {
+    page_count: usize,
+    page_bounds: (f32, f32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    NameAsc,
+    NameDesc,
+    DateNewest,
+    DateOldest,
+}
+
+impl SortMode {
+    fn label(&self) -> &'static str {
+        match self {
+            SortMode::NameAsc => "Name ↑",
+            SortMode::NameDesc => "Name ↓",
+            SortMode::DateNewest => "Newest",
+            SortMode::DateOldest => "Oldest",
+        }
+    }
+}
+
 struct PdfViewerApp {
-    directory: PathBuf,
+    directory: Option<PathBuf>,
     pdf_files: Vec<PathBuf>,
     current_file_idx: Option<usize>,
     current_page: usize,
     page_count: usize,
+    page_bounds: (f32, f32),
     zoom: f32,
     pan: egui::Vec2,
     texture: Option<egui::TextureHandle>,
+    rendered_scale: f32,
     needs_render: bool,
+    zoom_dirty_since: Option<Instant>,
+    viewport_size: egui::Vec2,
+    viewport_rect: egui::Rect,
+    pixels_per_point: f32,
     favorites: HashSet<PathBuf>,
     favorites_path: PathBuf,
     show_favorites_only: bool,
+    sort_mode: SortMode,
     last_dir_scan: Instant,
     last_file_check: Instant,
-    current_file_mtime: Option<SystemTime>,
+    file_mtimes: HashMap<PathBuf, SystemTime>,
     status_message: String,
     show_help: bool,
+    cache: RenderCache,
+    page_info_cache: HashMap<PathBuf, PageInfo>,
+    pending_precache: Vec<(PathBuf, usize, f32)>,
 }
 
 impl PdfViewerApp {
-    fn new(directory: PathBuf, _cc: &eframe::CreationContext) -> Self {
-        let favorites_path = directory.join(".pdfviewer_favorites.json");
+    fn new(source: Source, _cc: &eframe::CreationContext) -> Self {
+        let (directory, explicit_files) = match source {
+            Source::Directory(d) => (Some(d), None),
+            Source::Files(f) => (None, Some(f)),
+        };
+        let favorites_path = directory
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".pdfviewer_favorites.json");
         let favorites = load_favorites(&favorites_path);
         let mut app = Self {
             directory,
@@ -61,20 +187,35 @@ impl PdfViewerApp {
             current_file_idx: None,
             current_page: 0,
             page_count: 0,
+            page_bounds: (612.0, 792.0),
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             texture: None,
+            rendered_scale: 1.0,
             needs_render: false,
+            zoom_dirty_since: None,
+            viewport_size: egui::vec2(900.0, 700.0),
+            viewport_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(900.0, 700.0)),
+            pixels_per_point: 1.0,
             favorites,
             favorites_path,
             show_favorites_only: false,
+            sort_mode: SortMode::NameAsc,
             last_dir_scan: Instant::now(),
             last_file_check: Instant::now(),
-            current_file_mtime: None,
+            file_mtimes: HashMap::new(),
             status_message: "No PDF loaded".into(),
             show_help: false,
+            cache: RenderCache::new(),
+            page_info_cache: HashMap::new(),
+            pending_precache: Vec::new(),
         };
-        app.scan_directory();
+        if let Some(files) = explicit_files {
+            app.pdf_files = files;
+        } else {
+            app.scan_directory();
+        }
+        app.sort_files();
         if !app.pdf_files.is_empty() {
             app.current_file_idx = Some(0);
             app.load_current_file();
@@ -82,8 +223,63 @@ impl PdfViewerApp {
         app
     }
 
+    fn sort_files(&mut self) {
+        let current_path = self
+            .current_file_idx
+            .and_then(|i| self.pdf_files.get(i).cloned());
+
+        match self.sort_mode {
+            SortMode::NameAsc => self.pdf_files.sort(),
+            SortMode::NameDesc => {
+                self.pdf_files.sort();
+                self.pdf_files.reverse();
+            }
+            SortMode::DateNewest | SortMode::DateOldest => {
+                let mtimes: HashMap<PathBuf, SystemTime> = self
+                    .pdf_files
+                    .iter()
+                    .map(|p| {
+                        let m = std::fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(SystemTime::UNIX_EPOCH);
+                        (p.clone(), m)
+                    })
+                    .collect();
+                self.pdf_files.sort_by(|a, b| {
+                    let ma = mtimes.get(a).copied().unwrap_or(SystemTime::UNIX_EPOCH);
+                    let mb = mtimes.get(b).copied().unwrap_or(SystemTime::UNIX_EPOCH);
+                    if matches!(self.sort_mode, SortMode::DateNewest) {
+                        mb.cmp(&ma).then_with(|| a.cmp(b))
+                    } else {
+                        ma.cmp(&mb).then_with(|| a.cmp(b))
+                    }
+                });
+            }
+        }
+
+        if let Some(path) = current_path {
+            self.current_file_idx = self.pdf_files.iter().position(|p| p == &path);
+        }
+    }
+
+    fn fit_scale(&self) -> f32 {
+        let vw = self.viewport_size.x.max(100.0);
+        vw / self.page_bounds.0
+    }
+
+    fn effective_scale(&self) -> f32 {
+        self.fit_scale() * self.zoom * self.pixels_per_point
+    }
+
+    fn display_scale(&self) -> f32 {
+        self.fit_scale() * self.zoom
+    }
+
     fn scan_directory(&mut self) {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&self.directory)
+        let Some(ref directory) = self.directory else {
+            return;
+        };
+        let files: Vec<PathBuf> = std::fs::read_dir(directory)
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok())
@@ -94,12 +290,16 @@ impl PdfViewerApp {
             })
             .map(|e| e.path())
             .collect();
-        files.sort();
+
+        if files == self.pdf_files {
+            return;
+        }
 
         let current_path = self
             .current_file_idx
             .and_then(|i| self.pdf_files.get(i).cloned());
         self.pdf_files = files;
+        self.sort_files();
         if let Some(path) = current_path {
             self.current_file_idx = self.pdf_files.iter().position(|p| p == &path);
         }
@@ -114,6 +314,14 @@ impl PdfViewerApp {
             .collect()
     }
 
+    fn get_page_info_cached(&mut self, path: &Path) -> Result<&PageInfo, String> {
+        if !self.page_info_cache.contains_key(path) {
+            let info = load_page_info(path)?;
+            self.page_info_cache.insert(path.to_path_buf(), info);
+        }
+        Ok(self.page_info_cache.get(path).unwrap())
+    }
+
     fn load_current_file(&mut self) {
         let Some(idx) = self.current_file_idx else {
             return;
@@ -122,17 +330,30 @@ impl PdfViewerApp {
             return;
         };
 
-        self.current_file_mtime = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        if let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+            let stale = self
+                .file_mtimes
+                .get(&path)
+                .map_or(false, |old| mtime > *old);
+            if stale {
+                self.cache.invalidate_path(&path);
+                self.page_info_cache.remove(&path);
+            }
+            self.file_mtimes.insert(path.clone(), mtime);
+        }
 
-        match load_page_count(&path) {
-            Ok(count) => {
+        let info_result = self.get_page_info_cached(&path)
+            .map(|info| (info.page_count, info.page_bounds));
+        match info_result {
+            Ok((count, bounds)) => {
                 self.page_count = count;
+                self.page_bounds = bounds;
                 if self.current_page >= count {
                     self.current_page = count.saturating_sub(1);
                 }
                 self.needs_render = true;
+                self.zoom_dirty_since = None;
+                self.queue_precache();
                 self.update_status();
             }
             Err(e) => {
@@ -143,6 +364,58 @@ impl PdfViewerApp {
                 );
                 self.page_count = 0;
                 self.texture = None;
+            }
+        }
+    }
+
+    fn queue_precache(&mut self) {
+        self.pending_precache.clear();
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let Some(current_idx) = self.current_file_idx else {
+            return;
+        };
+        let Some(pos) = visible.iter().position(|&i| i == current_idx) else {
+            return;
+        };
+        let scale = self.effective_scale();
+
+        let neighbors = [
+            pos.wrapping_sub(1),
+            (pos + 1) % visible.len(),
+        ];
+        for &npos in &neighbors {
+            if npos < visible.len() && visible[npos] != current_idx {
+                let npath = self.pdf_files[visible[npos]].clone();
+                let nscale = self.precache_scale_for(&npath, scale);
+                let key = CacheKey::new(&npath, 0, nscale);
+                if !self.cache.images.contains_key(&key) {
+                    self.pending_precache.push((npath, 0, nscale));
+                }
+            }
+        }
+    }
+
+    fn precache_scale_for(&mut self, path: &Path, fallback_scale: f32) -> f32 {
+        if let Ok(info) = load_page_info(path) {
+            let fit = self.viewport_size.x.max(100.0) / info.page_bounds.0;
+            let s = fit * self.zoom;
+            self.page_info_cache.insert(path.to_path_buf(), info);
+            s
+        } else {
+            fallback_scale
+        }
+    }
+
+    fn process_precache(&mut self) {
+        if let Some((path, page, scale)) = self.pending_precache.pop() {
+            let key = CacheKey::new(&path, page, scale);
+            if !self.cache.images.contains_key(&key) {
+                if let Ok(image) = render_page(&path, page, scale) {
+                    self.cache.insert(key, image);
+                }
             }
         }
     }
@@ -162,13 +435,21 @@ impl PdfViewerApp {
                     fav,
                     self.current_page + 1,
                     self.page_count,
-                    self.zoom * 100.0
+                    self.zoom * 100.0,
                 );
             }
         }
     }
 
     fn render_if_needed(&mut self, ctx: &egui::Context) {
+        if let Some(dirty_since) = self.zoom_dirty_since {
+            if dirty_since.elapsed().as_millis() < ZOOM_DEBOUNCE_MS {
+                return;
+            }
+            self.zoom_dirty_since = None;
+            self.needs_render = true;
+        }
+
         if !self.needs_render {
             return;
         }
@@ -181,13 +462,28 @@ impl PdfViewerApp {
             return;
         };
 
-        match render_page(&path, self.current_page, self.zoom) {
+        let scale = self.effective_scale();
+        let key = CacheKey::new(&path, self.current_page, scale);
+
+        if let Some(image) = self.cache.get(&key) {
+            self.texture = Some(ctx.load_texture(
+                "pdf_page",
+                image.clone(),
+                egui::TextureOptions::LINEAR,
+            ));
+            self.rendered_scale = scale;
+            return;
+        }
+
+        match render_page(&path, self.current_page, scale) {
             Ok(image) => {
                 self.texture = Some(ctx.load_texture(
                     "pdf_page",
-                    image,
+                    image.clone(),
                     egui::TextureOptions::LINEAR,
                 ));
+                self.rendered_scale = scale;
+                self.cache.insert(key, image);
             }
             Err(e) => {
                 self.status_message = format!("Render error: {}", e);
@@ -200,18 +496,34 @@ impl PdfViewerApp {
         if self.last_file_check.elapsed().as_millis() >= FILE_CHECK_INTERVAL_MS {
             self.last_file_check = Instant::now();
 
-            if let Some(idx) = self.current_file_idx {
-                if let Some(path) = self.pdf_files.get(idx) {
-                    if let Ok(meta) = std::fs::metadata(path) {
-                        if let Ok(mtime) = meta.modified() {
-                            if self.current_file_mtime.map_or(false, |old| mtime > old) {
-                                self.current_file_mtime = Some(mtime);
-                                self.load_current_file();
-                            }
-                        }
+            let mut changed: Vec<PathBuf> = Vec::new();
+            for path in &self.pdf_files {
+                if let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) {
+                    let is_new = self
+                        .file_mtimes
+                        .get(path)
+                        .map_or(true, |old| mtime > *old);
+                    if is_new {
+                        self.file_mtimes.insert(path.clone(), mtime);
+                        changed.push(path.clone());
                     }
                 }
             }
+
+            for path in &changed {
+                self.cache.invalidate_path(path);
+                self.page_info_cache.remove(path);
+            }
+
+            let current_changed = self.current_file_idx.is_some_and(|idx| {
+                self.pdf_files
+                    .get(idx)
+                    .is_some_and(|p| changed.iter().any(|c| c == p))
+            });
+            if current_changed {
+                self.load_current_file();
+            }
+
         }
 
         if self.last_dir_scan.elapsed().as_millis() >= DIR_SCAN_INTERVAL_MS {
@@ -250,13 +562,36 @@ impl PdfViewerApp {
         }
     }
 
-    fn set_zoom(&mut self, new_zoom: f32) {
+    fn center_offset(&self) -> egui::Vec2 {
+        let ds = self.display_scale();
+        let img_w = self.page_bounds.0 * ds;
+        let img_h = self.page_bounds.1 * ds;
+        egui::vec2(
+            if img_w < self.viewport_size.x { (self.viewport_size.x - img_w) / 2.0 } else { 0.0 },
+            if img_h < self.viewport_size.y { (self.viewport_size.y - img_h) / 2.0 } else { 0.0 },
+        )
+    }
+
+    fn zoom_around(&mut self, focal_in_viewport: egui::Vec2, new_zoom: f32) {
         let new_zoom = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        if (new_zoom - self.zoom).abs() > f32::EPSILON {
-            self.zoom = new_zoom;
-            self.needs_render = true;
-            self.update_status();
+        if (new_zoom - self.zoom).abs() < f32::EPSILON {
+            return;
         }
+
+        let old_ds = self.display_scale();
+        let old_center = self.center_offset();
+
+        let page_point = (focal_in_viewport - old_center - self.pan) / old_ds;
+
+        self.zoom = new_zoom;
+
+        let new_ds = self.display_scale();
+        let new_center = self.center_offset();
+
+        self.pan = focal_in_viewport - new_center - page_point * new_ds;
+
+        self.zoom_dirty_since = Some(Instant::now());
+        self.update_status();
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
@@ -307,11 +642,10 @@ impl PdfViewerApp {
                 actions.push(Action::ZoomReset);
             }
 
-            if i.modifiers.ctrl {
-                let scroll = i.smooth_scroll_delta.y;
-                if scroll.abs() > 0.1 {
-                    actions.push(Action::ZoomBy(scroll * 0.003));
-                }
+            let scroll = i.smooth_scroll_delta.y;
+            if scroll.abs() > 0.1 {
+                let mouse = i.pointer.hover_pos().unwrap_or(egui::pos2(0.0, 0.0));
+                actions.push(Action::ScrollZoom(scroll, mouse));
             }
 
             if !i.modifiers.ctrl {
@@ -372,13 +706,25 @@ impl PdfViewerApp {
                 }
                 Action::NextFile => self.switch_file(1),
                 Action::PrevFile => self.switch_file(-1),
-                Action::ZoomIn => self.set_zoom(self.zoom + ZOOM_STEP),
-                Action::ZoomOut => self.set_zoom(self.zoom - ZOOM_STEP),
-                Action::ZoomReset => {
-                    self.set_zoom(1.0);
-                    self.pan = egui::Vec2::ZERO;
+                Action::ZoomIn => {
+                    let center = self.viewport_size / 2.0;
+                    self.zoom_around(center, self.zoom + ZOOM_STEP);
                 }
-                Action::ZoomBy(delta) => self.set_zoom(self.zoom + delta),
+                Action::ZoomOut => {
+                    let center = self.viewport_size / 2.0;
+                    self.zoom_around(center, self.zoom - ZOOM_STEP);
+                }
+                Action::ZoomReset => {
+                    self.zoom = 1.0;
+                    self.pan = egui::Vec2::ZERO;
+                    self.zoom_dirty_since = Some(Instant::now());
+                    self.update_status();
+                }
+                Action::ScrollZoom(scroll, mouse_pos) => {
+                    let focal = (mouse_pos - self.viewport_rect.min).max(egui::Vec2::ZERO);
+                    let factor = 1.0 + scroll * SCROLL_ZOOM_FACTOR;
+                    self.zoom_around(focal, self.zoom * factor);
+                }
                 Action::Pan(delta) => self.pan += delta,
                 Action::ToggleFavorite => {
                     if let Some(idx) = self.current_file_idx {
@@ -404,7 +750,7 @@ enum Action {
     ZoomIn,
     ZoomOut,
     ZoomReset,
-    ZoomBy(f32),
+    ScrollZoom(f32, egui::Pos2),
     Pan(egui::Vec2),
     ToggleFavorite,
     ToggleFavoritesOnly,
@@ -412,11 +758,19 @@ enum Action {
 
 impl eframe::App for PdfViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pixels_per_point = ctx.pixels_per_point();
         self.check_file_changes();
         self.handle_input(ctx);
         self.render_if_needed(ctx);
 
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        if self.zoom_dirty_since.is_some() || !self.pending_precache.is_empty() {
+            if !self.pending_precache.is_empty() {
+                self.process_precache();
+            }
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
 
         if self.show_help {
             egui::Window::new("Keyboard Shortcuts")
@@ -436,7 +790,7 @@ impl eframe::App for PdfViewerApp {
                                 ("[ / Ctrl+PgUp", "Previous file"),
                                 ("+ / -", "Zoom in / out"),
                                 ("Ctrl+0", "Reset zoom & pan"),
-                                ("Ctrl+Scroll", "Scroll zoom"),
+                                ("Scroll wheel", "Zoom"),
                                 ("Arrow keys", "Pan"),
                                 ("Mouse drag", "Pan"),
                                 ("F", "Toggle favorite"),
@@ -456,19 +810,46 @@ impl eframe::App for PdfViewerApp {
                 });
         }
 
+        let mtime_display = self
+            .current_file_idx
+            .and_then(|idx| self.pdf_files.get(idx))
+            .and_then(|p| self.file_mtimes.get(p))
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| {
+                let secs = d.as_secs() as i64;
+                let local_secs = secs + chrono_local_offset_secs();
+                let h = ((local_secs / 3600) % 24 + 24) % 24;
+                let m = ((local_secs / 60) % 60 + 60) % 60;
+                let sc = (local_secs % 60 + 60) % 60;
+                let days = local_secs / 86400;
+                let (y, mo, day) = days_to_ymd(days);
+                format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, day, h, m, sc)
+            })
+            .unwrap_or_default();
+
         egui::TopBottomPanel::bottom("status")
-            .exact_height(24.0)
+            .exact_height(36.0)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(&self.status_message);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label("F1/? for help");
+                        ui.separator();
+                        if !mtime_display.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("⏱ {}", mtime_display))
+                                    .size(16.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(120, 200, 255)),
+                            );
+                        }
                     });
                 });
             });
 
         let mut sidebar_file_click: Option<usize> = None;
         let mut sidebar_fav_toggle: Option<usize> = None;
+        let mut new_sort_mode: Option<SortMode> = None;
 
         egui::SidePanel::left("files")
             .default_width(250.0)
@@ -485,6 +866,27 @@ impl eframe::App for PdfViewerApp {
                             self.show_favorites_only = !self.show_favorites_only;
                         }
                     });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Sort:");
+                    egui::ComboBox::from_id_salt("sort_mode")
+                        .selected_text(self.sort_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                SortMode::NameAsc,
+                                SortMode::NameDesc,
+                                SortMode::DateNewest,
+                                SortMode::DateOldest,
+                            ] {
+                                if ui
+                                    .selectable_label(self.sort_mode == mode, mode.label())
+                                    .clicked()
+                                {
+                                    new_sort_mode = Some(mode);
+                                }
+                            }
+                        });
                 });
                 ui.separator();
 
@@ -512,6 +914,10 @@ impl eframe::App for PdfViewerApp {
                 });
             });
 
+        if let Some(mode) = new_sort_mode {
+            self.sort_mode = mode;
+            self.sort_files();
+        }
         if let Some(idx) = sidebar_fav_toggle {
             self.toggle_favorite_at(idx);
         }
@@ -522,6 +928,12 @@ impl eframe::App for PdfViewerApp {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            let available = ui.available_size();
+            if (available - self.viewport_size).length() > 1.0 {
+                self.viewport_size = available;
+                self.needs_render = true;
+            }
+
             if self.pdf_files.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.heading("No PDF files found");
@@ -529,45 +941,34 @@ impl eframe::App for PdfViewerApp {
                 return;
             }
 
-            if self.texture.is_none() {
+            let Some(texture) = &self.texture else {
                 ui.centered_and_justified(|ui| {
                     ui.label("No page to display");
                 });
                 return;
-            }
+            };
 
-            let available = ui.available_size();
             let (response, painter) =
                 ui.allocate_painter(available, egui::Sense::click_and_drag());
 
-            if let Some(texture) = &self.texture {
-                let tex_size = texture.size_vec2();
-                let base = response.rect.min.to_vec2();
+            self.viewport_rect = response.rect;
 
-                let center_x = if tex_size.x < available.x {
-                    (available.x - tex_size.x) / 2.0
-                } else {
-                    0.0
-                };
-                let center_y = if tex_size.y < available.y {
-                    (available.y - tex_size.y) / 2.0
-                } else {
-                    0.0
-                };
+            let tex_size = texture.size_vec2() * (self.display_scale() / self.rendered_scale);
+            let base = response.rect.min.to_vec2();
+            let co = self.center_offset();
 
-                let origin = egui::pos2(
-                    base.x + center_x + self.pan.x,
-                    base.y + center_y + self.pan.y,
-                );
-                let rect = egui::Rect::from_min_size(origin, tex_size);
+            let origin = egui::pos2(
+                base.x + co.x + self.pan.x,
+                base.y + co.y + self.pan.y,
+            );
+            let rect = egui::Rect::from_min_size(origin, tex_size);
 
-                painter.image(
-                    texture.id(),
-                    rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-            }
+            painter.image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
 
             if response.dragged() {
                 self.pan += response.drag_delta();
@@ -576,18 +977,23 @@ impl eframe::App for PdfViewerApp {
     }
 }
 
-fn load_page_count(path: &Path) -> Result<usize, String> {
+fn load_page_info(path: &Path) -> Result<PageInfo, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let doc = mupdf::Document::from_bytes(&bytes, "pdf").map_err(|e| e.to_string())?;
-    Ok(doc.page_count().map_err(|e| e.to_string())? as usize)
+    let count = doc.page_count().map_err(|e| e.to_string())? as usize;
+    let page = doc.load_page(0).map_err(|e| e.to_string())?;
+    let bounds = page.bounds().map_err(|e| e.to_string())?;
+    Ok(PageInfo {
+        page_count: count,
+        page_bounds: (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0),
+    })
 }
 
-fn render_page(path: &Path, page_num: usize, zoom: f32) -> Result<egui::ColorImage, String> {
+fn render_page(path: &Path, page_num: usize, scale: f32) -> Result<egui::ColorImage, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let doc = mupdf::Document::from_bytes(&bytes, "pdf").map_err(|e| e.to_string())?;
     let page = doc.load_page(page_num as i32).map_err(|e| e.to_string())?;
 
-    let scale = BASE_DPI / 72.0 * zoom;
     let matrix = mupdf::Matrix::new_scale(scale, scale);
     let cs = mupdf::Colorspace::device_rgb();
     let pixmap = page
@@ -630,4 +1036,41 @@ fn save_favorites(path: &Path, favorites: &HashSet<PathBuf>) {
     if let Ok(json) = serde_json::to_string_pretty(favorites) {
         let _ = std::fs::write(path, json);
     }
+}
+
+fn chrono_local_offset_secs() -> i64 {
+    // Use libc localtime to get UTC offset
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    #[cfg(unix)]
+    {
+        use std::mem::MaybeUninit;
+        let mut tm = MaybeUninit::<libc::tm>::uninit();
+        let t = now as libc::time_t;
+        unsafe {
+            libc::localtime_r(&t, tm.as_mut_ptr());
+            (*tm.as_ptr()).tm_gmtoff
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn days_to_ymd(mut days: i64) -> (i64, i64, i64) {
+    // Civil days from epoch to (year, month, day)
+    days += 719468;
+    let era = if days >= 0 { days } else { days - 146096 } / 146097;
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
 }

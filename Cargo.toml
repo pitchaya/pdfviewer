@@ -2,12 +2,20 @@
 name = "pdfviewer"
 version = "0.1.0"
 edition = "2021"
+default-run = "pdfviewer"
 
 [dependencies]
 eframe = "0.31"
 mupdf = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+libc = "0.2"
+
+[[bin]]
+name = "profile"
+path = "benches/profile.rs"
+
+autobenches = false
 
 [profile.release]
 opt-level = 2

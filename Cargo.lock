@@ -2530,6 +2530,7 @@ name = "pdfviewer"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "libc",
  "mupdf",
  "serde",
  "serde_json",
