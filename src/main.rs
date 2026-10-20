@@ -15,7 +15,7 @@ const ZOOM_DEBOUNCE_MS: u128 = 120;
 
 enum Source {
     Directory(PathBuf),
-    Files(Vec<PathBuf>),
+    Patterns(Vec<String>),
 }
 
 fn main() -> eframe::Result<()> {
@@ -23,24 +23,13 @@ fn main() -> eframe::Result<()> {
 
     let source = if args.is_empty() {
         Source::Directory(std::env::current_dir().expect("cannot determine current directory"))
-    } else if args.len() == 1 && PathBuf::from(&args[0]).is_dir() {
+    } else if args.len() == 1
+        && !has_glob_chars(&args[0])
+        && PathBuf::from(&args[0]).is_dir()
+    {
         Source::Directory(PathBuf::from(&args[0]))
     } else {
-        let files: Vec<PathBuf> = args
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| {
-                p.extension()
-                    .is_some_and(|ext| ext.to_ascii_lowercase() == "pdf")
-            })
-            .filter(|p| p.exists())
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-            .collect();
-        if files.is_empty() {
-            Source::Directory(std::env::current_dir().expect("cannot determine current directory"))
-        } else {
-            Source::Files(files)
-        }
+        Source::Patterns(args)
     };
 
     let options = eframe::NativeOptions {
@@ -55,6 +44,113 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(PdfViewerApp::new(source, cc)))),
     )
+}
+
+const SUPPORTED_EXTENSIONS: &[&str] = &["pdf", "png"];
+
+fn is_supported_ext(ext: &std::ffi::OsStr) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    SUPPORTED_EXTENSIONS.iter().any(|s| ext == *s)
+}
+
+// MuPDF picks a document handler (PDF, or its image handler for PNG) from this hint.
+fn doc_magic(path: &Path) -> String {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| "pdf".into())
+}
+
+fn has_glob_chars(s: &str) -> bool {
+    s.contains(['*', '?', '[', '{'])
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let bytes = pattern.as_bytes();
+    let mut start = None;
+    let mut depth = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    let s = start.unwrap();
+                    let prefix = &pattern[..s];
+                    let suffix = &pattern[i + 1..];
+                    let inside = &pattern[s + 1..i];
+                    let parts = split_top_comma(inside);
+                    let mut out = Vec::new();
+                    for part in parts {
+                        let combined = format!("{}{}{}", prefix, part, suffix);
+                        out.extend(expand_braces(&combined));
+                    }
+                    return out;
+                }
+            }
+            _ => {}
+        }
+    }
+    vec![pattern.to_string()]
+}
+
+fn split_top_comma(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0;
+    let mut last = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&s[last..i]);
+                last = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[last..]);
+    parts
+}
+
+fn expand_patterns(patterns: &[String]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for pat in patterns {
+        let expanded = expand_braces(pat);
+        for sub in expanded {
+            if has_glob_chars(&sub) {
+                if let Ok(paths) = glob::glob(&sub) {
+                    for p in paths.flatten() {
+                        if p.extension()
+                            .is_some_and(is_supported_ext)
+                        {
+                            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                            if seen.insert(canon.clone()) {
+                                found.push(canon);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let p = PathBuf::from(&sub);
+                if p.exists()
+                    && p.extension()
+                        .is_some_and(is_supported_ext)
+                {
+                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                    if seen.insert(canon.clone()) {
+                        found.push(canon);
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 #[derive(Hash, Eq, PartialEq, Clone)]
@@ -142,6 +238,7 @@ impl SortMode {
 
 struct PdfViewerApp {
     directory: Option<PathBuf>,
+    patterns: Option<Vec<String>>,
     pdf_files: Vec<PathBuf>,
     current_file_idx: Option<usize>,
     current_page: usize,
@@ -160,6 +257,7 @@ struct PdfViewerApp {
     favorites_path: PathBuf,
     show_favorites_only: bool,
     sort_mode: SortMode,
+    filter_text: String,
     last_dir_scan: Instant,
     last_file_check: Instant,
     file_mtimes: HashMap<PathBuf, SystemTime>,
@@ -172,9 +270,9 @@ struct PdfViewerApp {
 
 impl PdfViewerApp {
     fn new(source: Source, _cc: &eframe::CreationContext) -> Self {
-        let (directory, explicit_files) = match source {
+        let (directory, patterns) = match source {
             Source::Directory(d) => (Some(d), None),
-            Source::Files(f) => (None, Some(f)),
+            Source::Patterns(p) => (None, Some(p)),
         };
         let favorites_path = directory
             .as_deref()
@@ -183,6 +281,7 @@ impl PdfViewerApp {
         let favorites = load_favorites(&favorites_path);
         let mut app = Self {
             directory,
+            patterns,
             pdf_files: Vec::new(),
             current_file_idx: None,
             current_page: 0,
@@ -201,17 +300,18 @@ impl PdfViewerApp {
             favorites_path,
             show_favorites_only: false,
             sort_mode: SortMode::NameAsc,
+            filter_text: String::new(),
             last_dir_scan: Instant::now(),
             last_file_check: Instant::now(),
             file_mtimes: HashMap::new(),
-            status_message: "No PDF loaded".into(),
+            status_message: "No file loaded".into(),
             show_help: false,
             cache: RenderCache::new(),
             page_info_cache: HashMap::new(),
             pending_precache: Vec::new(),
         };
-        if let Some(files) = explicit_files {
-            app.pdf_files = files;
+        if let Some(ref pats) = app.patterns {
+            app.pdf_files = expand_patterns(pats);
         } else {
             app.scan_directory();
         }
@@ -221,6 +321,48 @@ impl PdfViewerApp {
             app.load_current_file();
         }
         app
+    }
+
+    fn refresh(&mut self) {
+        let current_path = self
+            .current_file_idx
+            .and_then(|i| self.pdf_files.get(i).cloned());
+
+        if let Some(pats) = self.patterns.clone() {
+            self.pdf_files = expand_patterns(&pats);
+        } else {
+            let Some(ref directory) = self.directory else {
+                return;
+            };
+            self.pdf_files = std::fs::read_dir(directory)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.path()
+                        .extension()
+                        .is_some_and(is_supported_ext)
+                })
+                .map(|e| e.path())
+                .collect();
+        }
+        self.sort_files();
+        self.current_file_idx = current_path
+            .as_ref()
+            .and_then(|p| self.pdf_files.iter().position(|x| x == p));
+        if self.current_file_idx.is_none() && !self.pdf_files.is_empty() {
+            self.current_file_idx = Some(0);
+        }
+        // Force reload of currently shown file (in case it was modified)
+        if let Some(idx) = self.current_file_idx {
+            if let Some(path) = self.pdf_files.get(idx).cloned() {
+                self.cache.invalidate_path(&path);
+                self.page_info_cache.remove(&path);
+                self.file_mtimes.remove(&path);
+            }
+            self.load_current_file();
+        }
+        self.status_message = format!("Refreshed: {} files", self.pdf_files.len());
     }
 
     fn sort_files(&mut self) {
@@ -286,7 +428,7 @@ impl PdfViewerApp {
             .filter(|e| {
                 e.path()
                     .extension()
-                    .is_some_and(|ext| ext.to_ascii_lowercase() == "pdf")
+                    .is_some_and(is_supported_ext)
             })
             .map(|e| e.path())
             .collect();
@@ -305,11 +447,44 @@ impl PdfViewerApp {
         }
     }
 
+    fn open_directory(&mut self, dir: PathBuf) {
+        self.directory = Some(dir.clone());
+        self.patterns = None;
+        self.favorites_path = dir.join(".pdfviewer_favorites.json");
+        self.favorites = load_favorites(&self.favorites_path);
+        self.cache = RenderCache::new();
+        self.page_info_cache.clear();
+        self.file_mtimes.clear();
+        self.pdf_files.clear();
+        self.current_file_idx = None;
+        self.current_page = 0;
+        self.texture = None;
+        self.pan = egui::Vec2::ZERO;
+        self.zoom = 1.0;
+        self.zoom_dirty_since = None;
+        self.scan_directory();
+        if !self.pdf_files.is_empty() {
+            self.current_file_idx = Some(0);
+            self.load_current_file();
+        } else {
+            self.status_message = format!("No PDF or PNG files in {}", dir.display());
+        }
+    }
+
     fn visible_indices(&self) -> Vec<usize> {
+        let needle = self.filter_text.to_lowercase();
         self.pdf_files
             .iter()
             .enumerate()
             .filter(|(_, p)| !self.show_favorites_only || self.favorites.contains(*p))
+            .filter(|(_, p)| {
+                if needle.is_empty() {
+                    return true;
+                }
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase().contains(&needle))
+                    .unwrap_or(false)
+            })
             .map(|(i, _)| i)
             .collect()
     }
@@ -596,6 +771,7 @@ impl PdfViewerApp {
 
     fn handle_input(&mut self, ctx: &egui::Context) {
         let mut actions: Vec<Action> = Vec::new();
+        let typing = ctx.wants_keyboard_input();
 
         ctx.input(|i| {
             if i.key_pressed(egui::Key::F1)
@@ -644,8 +820,11 @@ impl PdfViewerApp {
 
             let scroll = i.smooth_scroll_delta.y;
             if scroll.abs() > 0.1 {
-                let mouse = i.pointer.hover_pos().unwrap_or(egui::pos2(0.0, 0.0));
-                actions.push(Action::ScrollZoom(scroll, mouse));
+                if let Some(mouse) = i.pointer.hover_pos() {
+                    if self.viewport_rect.contains(mouse) {
+                        actions.push(Action::ScrollZoom(scroll, mouse));
+                    }
+                }
             }
 
             if !i.modifiers.ctrl {
@@ -663,11 +842,23 @@ impl PdfViewerApp {
                 }
             }
 
-            if i.key_pressed(egui::Key::F) && !i.modifiers.ctrl {
+            if !typing && i.key_pressed(egui::Key::F) && !i.modifiers.ctrl {
                 actions.push(Action::ToggleFavorite);
             }
-            if i.key_pressed(egui::Key::Tab) {
+            if !typing && i.key_pressed(egui::Key::Backslash) {
                 actions.push(Action::ToggleFavoritesOnly);
+            }
+            if i.key_pressed(egui::Key::O) && i.modifiers.ctrl {
+                actions.push(Action::OpenFolder);
+            }
+            if !typing && i.key_pressed(egui::Key::R) && !i.modifiers.ctrl {
+                actions.push(Action::Refresh);
+            }
+            if i.key_pressed(egui::Key::F5) {
+                actions.push(Action::Refresh);
+            }
+            if !typing && i.key_pressed(egui::Key::S) && !i.modifiers.ctrl {
+                actions.push(Action::CycleSort);
             }
         });
 
@@ -734,6 +925,28 @@ impl PdfViewerApp {
                 Action::ToggleFavoritesOnly => {
                     self.show_favorites_only = !self.show_favorites_only;
                 }
+                Action::OpenFolder => {
+                    let starting = self
+                        .directory
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    if let Some(picked) =
+                        rfd::FileDialog::new().set_directory(&starting).pick_folder()
+                    {
+                        self.open_directory(picked);
+                    }
+                }
+                Action::Refresh => self.refresh(),
+                Action::CycleSort => {
+                    self.sort_mode = match self.sort_mode {
+                        SortMode::NameAsc => SortMode::NameDesc,
+                        SortMode::NameDesc => SortMode::DateNewest,
+                        SortMode::DateNewest => SortMode::DateOldest,
+                        SortMode::DateOldest => SortMode::NameAsc,
+                    };
+                    self.sort_files();
+                    self.status_message = format!("Sort: {}", self.sort_mode.label());
+                }
             }
         }
     }
@@ -754,6 +967,9 @@ enum Action {
     Pan(egui::Vec2),
     ToggleFavorite,
     ToggleFavoritesOnly,
+    OpenFolder,
+    Refresh,
+    CycleSort,
 }
 
 impl eframe::App for PdfViewerApp {
@@ -794,7 +1010,10 @@ impl eframe::App for PdfViewerApp {
                                 ("Arrow keys", "Pan"),
                                 ("Mouse drag", "Pan"),
                                 ("F", "Toggle favorite"),
-                                ("Tab", "Toggle favorites-only"),
+                                ("\\", "Toggle favorites-only"),
+                                ("Ctrl+O", "Open folder"),
+                                ("R / F5", "Refresh file list"),
+                                ("S", "Cycle sort mode"),
                                 ("F1 / ?", "Toggle this help"),
                             ];
                             for (key, desc) in shortcuts {
@@ -850,6 +1069,8 @@ impl eframe::App for PdfViewerApp {
         let mut sidebar_file_click: Option<usize> = None;
         let mut sidebar_fav_toggle: Option<usize> = None;
         let mut new_sort_mode: Option<SortMode> = None;
+        let mut open_folder_clicked = false;
+        let mut refresh_clicked = false;
 
         egui::SidePanel::left("files")
             .default_width(250.0)
@@ -866,6 +1087,48 @@ impl eframe::App for PdfViewerApp {
                             self.show_favorites_only = !self.show_favorites_only;
                         }
                     });
+                });
+
+                ui.horizontal(|ui| {
+                    if ui.button("📂 Open").on_hover_text("Open folder (Ctrl+O)").clicked() {
+                        open_folder_clicked = true;
+                    }
+                    if ui
+                        .button("🔄 Refresh")
+                        .on_hover_text("Refresh file list (R / F5)")
+                        .clicked()
+                    {
+                        refresh_clicked = true;
+                    }
+                });
+                if let Some(dir) = &self.directory {
+                    ui.label(
+                        egui::RichText::new(dir.display().to_string())
+                            .small()
+                            .weak(),
+                    );
+                } else if let Some(pats) = &self.patterns {
+                    ui.label(
+                        egui::RichText::new(format!("patterns: {}", pats.join(" ")))
+                            .small()
+                            .weak(),
+                    )
+                    .on_hover_text(pats.join("\n"));
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("🔍");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.filter_text)
+                            .hint_text("filter…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if !self.filter_text.is_empty()
+                        && resp.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        self.filter_text.clear();
+                    }
                 });
 
                 ui.horizontal(|ui| {
@@ -914,6 +1177,18 @@ impl eframe::App for PdfViewerApp {
                 });
             });
 
+        if open_folder_clicked {
+            let starting = self
+                .directory
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            if let Some(picked) = rfd::FileDialog::new().set_directory(&starting).pick_folder() {
+                self.open_directory(picked);
+            }
+        }
+        if refresh_clicked {
+            self.refresh();
+        }
         if let Some(mode) = new_sort_mode {
             self.sort_mode = mode;
             self.sort_files();
@@ -936,7 +1211,7 @@ impl eframe::App for PdfViewerApp {
 
             if self.pdf_files.is_empty() {
                 ui.centered_and_justified(|ui| {
-                    ui.heading("No PDF files found");
+                    ui.heading("No PDF or PNG files found");
                 });
                 return;
             }
@@ -979,7 +1254,7 @@ impl eframe::App for PdfViewerApp {
 
 fn load_page_info(path: &Path) -> Result<PageInfo, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let doc = mupdf::Document::from_bytes(&bytes, "pdf").map_err(|e| e.to_string())?;
+    let doc = mupdf::Document::from_bytes(&bytes, &doc_magic(path)).map_err(|e| e.to_string())?;
     let count = doc.page_count().map_err(|e| e.to_string())? as usize;
     let page = doc.load_page(0).map_err(|e| e.to_string())?;
     let bounds = page.bounds().map_err(|e| e.to_string())?;
@@ -991,7 +1266,7 @@ fn load_page_info(path: &Path) -> Result<PageInfo, String> {
 
 fn render_page(path: &Path, page_num: usize, scale: f32) -> Result<egui::ColorImage, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let doc = mupdf::Document::from_bytes(&bytes, "pdf").map_err(|e| e.to_string())?;
+    let doc = mupdf::Document::from_bytes(&bytes, &doc_magic(path)).map_err(|e| e.to_string())?;
     let page = doc.load_page(page_num as i32).map_err(|e| e.to_string())?;
 
     let matrix = mupdf::Matrix::new_scale(scale, scale);
