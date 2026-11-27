@@ -46,7 +46,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-const SUPPORTED_EXTENSIONS: &[&str] = &["pdf", "png"];
+const SUPPORTED_EXTENSIONS: &[&str] = &["pdf", "png", "svg"];
 
 fn is_supported_ext(ext: &std::ffi::OsStr) -> bool {
     let ext = ext.to_ascii_lowercase();
@@ -213,8 +213,8 @@ impl RenderCache {
 }
 
 struct PageInfo {
-    page_count: usize,
-    page_bounds: (f32, f32),
+    // Size in points of every page; sheets in one PDF can differ in size and orientation.
+    page_bounds: Vec<(f32, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,6 +244,8 @@ struct PdfViewerApp {
     current_page: usize,
     page_count: usize,
     page_bounds: (f32, f32),
+    sheet_bounds: Vec<(f32, f32)>,
+    scroll_to_sheet: bool,
     zoom: f32,
     pan: egui::Vec2,
     texture: Option<egui::TextureHandle>,
@@ -287,6 +289,8 @@ impl PdfViewerApp {
             current_page: 0,
             page_count: 0,
             page_bounds: (612.0, 792.0),
+            sheet_bounds: Vec::new(),
+            scroll_to_sheet: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             texture: None,
@@ -518,14 +522,17 @@ impl PdfViewerApp {
         }
 
         let info_result = self.get_page_info_cached(&path)
-            .map(|info| (info.page_count, info.page_bounds));
+            .map(|info| info.page_bounds.clone());
         match info_result {
-            Ok((count, bounds)) => {
+            Ok(bounds) => {
+                let count = bounds.len();
                 self.page_count = count;
-                self.page_bounds = bounds;
+                self.sheet_bounds = bounds;
                 if self.current_page >= count {
                     self.current_page = count.saturating_sub(1);
                 }
+                self.page_bounds = self.current_sheet_bounds();
+                self.scroll_to_sheet = true;
                 self.needs_render = true;
                 self.zoom_dirty_since = None;
                 self.queue_precache();
@@ -538,6 +545,7 @@ impl PdfViewerApp {
                     e
                 );
                 self.page_count = 0;
+                self.sheet_bounds.clear();
                 self.texture = None;
             }
         }
@@ -555,33 +563,71 @@ impl PdfViewerApp {
         let Some(pos) = visible.iter().position(|&i| i == current_idx) else {
             return;
         };
-        let scale = self.effective_scale();
+        let current_path = self.pdf_files[current_idx].clone();
 
+        // Neighbouring files (at the page that switching to them would land on) first,
+        // then neighbouring sheets of the current file;
+        // `process_precache` pops from the back, so sheets are rendered first.
         let neighbors = [
             pos.wrapping_sub(1),
             (pos + 1) % visible.len(),
         ];
+        let mut targets: Vec<(PathBuf, usize)> = Vec::new();
         for &npos in &neighbors {
             if npos < visible.len() && visible[npos] != current_idx {
                 let npath = self.pdf_files[visible[npos]].clone();
-                let nscale = self.precache_scale_for(&npath, scale);
-                let key = CacheKey::new(&npath, 0, nscale);
-                if !self.cache.images.contains_key(&key) {
-                    self.pending_precache.push((npath, 0, nscale));
-                }
+                let current_page = self.current_page;
+                let Ok(info) = self.get_page_info_cached(&npath) else {
+                    continue;
+                };
+                let npage = current_page.min(info.page_bounds.len().saturating_sub(1));
+                targets.push((npath, npage));
+            }
+        }
+        if self.current_page > 0 {
+            targets.push((current_path.clone(), self.current_page - 1));
+        }
+        if self.current_page + 1 < self.page_count {
+            targets.push((current_path, self.current_page + 1));
+        }
+
+        for (path, page) in targets {
+            let Some(scale) = self.precache_scale_for(&path, page) else {
+                continue;
+            };
+            let key = CacheKey::new(&path, page, scale);
+            if !self.cache.images.contains_key(&key) {
+                self.pending_precache.push((path, page, scale));
             }
         }
     }
 
-    fn precache_scale_for(&mut self, path: &Path, fallback_scale: f32) -> f32 {
-        if let Ok(info) = load_page_info(path) {
-            let fit = self.viewport_size.x.max(100.0) / info.page_bounds.0;
-            let s = fit * self.zoom;
-            self.page_info_cache.insert(path.to_path_buf(), info);
-            s
-        } else {
-            fallback_scale
+    // Must match `effective_scale` for that sheet, or the precached image is never hit.
+    fn precache_scale_for(&mut self, path: &Path, page: usize) -> Option<f32> {
+        let width = self.get_page_info_cached(path).ok()?.page_bounds.get(page)?.0;
+        let fit = self.viewport_size.x.max(100.0) / width;
+        Some(fit * self.zoom * self.pixels_per_point)
+    }
+
+    fn current_sheet_bounds(&self) -> (f32, f32) {
+        self.sheet_bounds
+            .get(self.current_page)
+            .copied()
+            .unwrap_or((612.0, 792.0))
+    }
+
+    fn go_to_page(&mut self, page: usize) {
+        if page >= self.page_count || page == self.current_page {
+            return;
         }
+        self.current_page = page;
+        self.page_bounds = self.current_sheet_bounds();
+        self.scroll_to_sheet = true;
+        self.pan = egui::Vec2::ZERO;
+        self.needs_render = true;
+        self.zoom_dirty_since = None;
+        self.queue_precache();
+        self.update_status();
     }
 
     fn process_precache(&mut self) {
@@ -722,8 +768,8 @@ impl PdfViewerApp {
             None => 0,
         };
 
+        // Keep the page number; `load_current_file` clamps it to the new file's page count.
         self.current_file_idx = Some(visible[new_pos]);
-        self.current_page = 0;
         self.load_current_file();
     }
 
@@ -865,36 +911,14 @@ impl PdfViewerApp {
         for action in actions {
             match action {
                 Action::ToggleHelp => self.show_help = !self.show_help,
-                Action::NextPage => {
-                    if self.current_page + 1 < self.page_count {
-                        self.current_page += 1;
-                        self.pan = egui::Vec2::ZERO;
-                        self.needs_render = true;
-                        self.update_status();
-                    }
-                }
+                Action::NextPage => self.go_to_page(self.current_page + 1),
                 Action::PrevPage => {
                     if self.current_page > 0 {
-                        self.current_page -= 1;
-                        self.pan = egui::Vec2::ZERO;
-                        self.needs_render = true;
-                        self.update_status();
+                        self.go_to_page(self.current_page - 1);
                     }
                 }
-                Action::FirstPage => {
-                    self.current_page = 0;
-                    self.pan = egui::Vec2::ZERO;
-                    self.needs_render = true;
-                    self.update_status();
-                }
-                Action::LastPage => {
-                    if self.page_count > 0 {
-                        self.current_page = self.page_count - 1;
-                        self.pan = egui::Vec2::ZERO;
-                        self.needs_render = true;
-                        self.update_status();
-                    }
-                }
+                Action::FirstPage => self.go_to_page(0),
+                Action::LastPage => self.go_to_page(self.page_count.saturating_sub(1)),
                 Action::NextFile => self.switch_file(1),
                 Action::PrevFile => self.switch_file(-1),
                 Action::ZoomIn => {
@@ -1067,6 +1091,7 @@ impl eframe::App for PdfViewerApp {
             });
 
         let mut sidebar_file_click: Option<usize> = None;
+        let mut sheet_click: Option<usize> = None;
         let mut sidebar_fav_toggle: Option<usize> = None;
         let mut new_sort_mode: Option<SortMode> = None;
         let mut open_folder_clicked = false;
@@ -1151,9 +1176,53 @@ impl eframe::App for PdfViewerApp {
                             }
                         });
                 });
+
+                if self.page_count > 1 {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.strong("Sheets");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let at_last = self.current_page + 1 >= self.page_count;
+                            if ui
+                                .add_enabled(!at_last, egui::Button::new("▶").small())
+                                .on_hover_text("Next sheet (PgDown / Space)")
+                                .clicked()
+                            {
+                                sheet_click = Some(self.current_page + 1);
+                            }
+                            ui.label(format!("{} / {}", self.current_page + 1, self.page_count));
+                            if ui
+                                .add_enabled(self.current_page > 0, egui::Button::new("◀").small())
+                                .on_hover_text("Previous sheet (PgUp / Shift+Space)")
+                                .clicked()
+                            {
+                                sheet_click = self.current_page.checked_sub(1);
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("sheets")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for (i, &bounds) in self.sheet_bounds.iter().enumerate() {
+                                let label = format!("{:>3}  {}", i + 1, sheet_size_label(bounds));
+                                let resp = ui.selectable_label(
+                                    self.current_page == i,
+                                    egui::RichText::new(label).monospace(),
+                                );
+                                if self.current_page == i && self.scroll_to_sheet {
+                                    resp.scroll_to_me(None);
+                                    self.scroll_to_sheet = false;
+                                }
+                                if resp.clicked() {
+                                    sheet_click = Some(i);
+                                }
+                            }
+                        });
+                }
                 ui.separator();
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("files").show(ui, |ui| {
                     let visible = self.visible_indices();
                     if visible.is_empty() {
                         ui.label("No files to show");
@@ -1196,9 +1265,11 @@ impl eframe::App for PdfViewerApp {
         if let Some(idx) = sidebar_fav_toggle {
             self.toggle_favorite_at(idx);
         }
+        if let Some(page) = sheet_click {
+            self.go_to_page(page);
+        }
         if let Some(idx) = sidebar_file_click {
             self.current_file_idx = Some(idx);
-            self.current_page = 0;
             self.load_current_file();
         }
 
@@ -1253,18 +1324,29 @@ impl eframe::App for PdfViewerApp {
 }
 
 fn load_page_info(path: &Path) -> Result<PageInfo, String> {
+    if doc_magic(path) == "svg" {
+        let size = load_svg(path)?.size();
+        return Ok(PageInfo { page_bounds: vec![(size.width(), size.height())] });
+    }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let doc = mupdf::Document::from_bytes(&bytes, &doc_magic(path)).map_err(|e| e.to_string())?;
-    let count = doc.page_count().map_err(|e| e.to_string())? as usize;
-    let page = doc.load_page(0).map_err(|e| e.to_string())?;
-    let bounds = page.bounds().map_err(|e| e.to_string())?;
-    Ok(PageInfo {
-        page_count: count,
-        page_bounds: (bounds.x1 - bounds.x0, bounds.y1 - bounds.y0),
-    })
+    let count = doc.page_count().map_err(|e| e.to_string())?;
+    let mut page_bounds = Vec::with_capacity(count.max(0) as usize);
+    for i in 0..count {
+        let page = doc.load_page(i).map_err(|e| e.to_string())?;
+        let b = page.bounds().map_err(|e| e.to_string())?;
+        page_bounds.push((b.x1 - b.x0, b.y1 - b.y0));
+    }
+    if page_bounds.is_empty() {
+        return Err("document has no pages".into());
+    }
+    Ok(PageInfo { page_bounds })
 }
 
 fn render_page(path: &Path, page_num: usize, scale: f32) -> Result<egui::ColorImage, String> {
+    if doc_magic(path) == "svg" {
+        return render_svg(path, scale);
+    }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let doc = mupdf::Document::from_bytes(&bytes, &doc_magic(path)).map_err(|e| e.to_string())?;
     let page = doc.load_page(page_num as i32).map_err(|e| e.to_string())?;
@@ -1298,6 +1380,67 @@ fn render_page(path: &Path, page_num: usize, scale: f32) -> Result<egui::ColorIm
         size: [width, height],
         pixels,
     })
+}
+
+const PAPER_SIZES_MM: &[(&str, f32, f32)] = &[
+    ("A0", 841.0, 1189.0),
+    ("A1", 594.0, 841.0),
+    ("A2", 420.0, 594.0),
+    ("A3", 297.0, 420.0),
+    ("A4", 210.0, 297.0),
+    ("A5", 148.0, 210.0),
+    ("Letter", 215.9, 279.4),
+    ("Legal", 215.9, 355.6),
+    ("Tabloid", 279.4, 431.8),
+];
+
+// e.g. "A3 landscape" or "500×300 mm portrait"; bounds are in PDF points (1/72 inch).
+fn sheet_size_label(bounds: (f32, f32)) -> String {
+    let to_mm = |pt: f32| pt * 25.4 / 72.0;
+    let (w, h) = (to_mm(bounds.0), to_mm(bounds.1));
+    let orientation = if w > h { "landscape" } else { "portrait" };
+    let (short, long) = (w.min(h), w.max(h));
+    let name = PAPER_SIZES_MM
+        .iter()
+        .find(|(_, a, b)| (short - a).abs() < 3.0 && (long - b).abs() < 3.0)
+        .map(|(n, _, _)| n.to_string())
+        .unwrap_or_else(|| format!("{:.0}×{:.0} mm", w, h));
+    format!("{} {}", name, orientation)
+}
+
+// MuPDF's SVG handler ignores clip paths and the x/y of nested <svg> elements, which
+// scrambles CAD exports, so SVGs are rendered with resvg instead.
+fn load_svg(path: &Path) -> Result<resvg::usvg::Tree, String> {
+    static FONTS: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    let fontdb = FONTS.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    });
+    let options = resvg::usvg::Options {
+        resources_dir: path.parent().map(Path::to_path_buf),
+        fontdb: fontdb.clone(),
+        ..Default::default()
+    };
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    resvg::usvg::Tree::from_data(&data, &options).map_err(|e| e.to_string())
+}
+
+fn render_svg(path: &Path, scale: f32) -> Result<egui::ColorImage, String> {
+    let tree = load_svg(path)?;
+    let size = tree.size();
+    let width = (size.width() * scale).ceil().max(1.0) as u32;
+    let height = (size.height() * scale).ceil().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| format!("cannot allocate {}x{} image", width, height))?;
+    // White background to match how MuPDF renders PDF pages.
+    pixmap.fill(resvg::tiny_skia::Color::WHITE);
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    Ok(egui::ColorImage::from_rgba_premultiplied(
+        [width as usize, height as usize],
+        pixmap.data(),
+    ))
 }
 
 fn load_favorites(path: &Path) -> HashSet<PathBuf> {
@@ -1348,4 +1491,58 @@ fn days_to_ymd(mut days: i64) -> (i64, i64, i64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_clip_paths_and_nested_svg_placement() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-svg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.svg");
+        // Red is clipped to the left 50x50; the blue nested <svg> sits at x=100 and clips its 100x100 rect to 50x50.
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+            <defs><clipPath id="c"><rect width="50" height="50"/></clipPath></defs>
+            <rect width="200" height="100" fill="red" clip-path="url(#c)"/>
+            <svg x="100" width="50" height="50"><rect width="100" height="100" fill="blue"/></svg>
+        </svg>"#).unwrap();
+        let info = load_page_info(&path).unwrap();
+        let img = render_page(&path, 0, 1.0).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(info.page_bounds, vec![(200.0, 100.0)]);
+        let px = |x: usize, y: usize| img.pixels[y * img.size[0] + x];
+        assert_eq!(px(25, 25), egui::Color32::RED);
+        assert_eq!(px(75, 75), egui::Color32::WHITE);
+        assert_eq!(px(125, 25), egui::Color32::BLUE);
+        assert_eq!(px(125, 75), egui::Color32::WHITE);
+        assert_eq!(px(175, 25), egui::Color32::WHITE);
+    }
+
+    // Three nested clip groups plus far off-canvas content blanked everything in resvg 0.50.0
+    // (fixed by linebender/resvg#1238); reduced from a CAD title block.
+    #[test]
+    fn svg_deeply_nested_clips_keep_content() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-svg-nested");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.svg");
+        std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="340" height="116" viewBox="0 0 340 116">
+            <defs>
+            <clipPath id="a"><path transform="matrix(1,0,0,-1,-2650.394,116.51369)" d="M0 0H2991.13V897.0901H0Z"/></clipPath>
+            <clipPath id="b"><path transform="matrix(1,0,0,-1,-2677.7442,1576.0136)" d="M27.35 1459.5H3018.48V2356.59H27.35Z"/></clipPath>
+            <clipPath id="c"><path transform="matrix(1,0,0,-1,-2677.7442,1576.0136)" d="M0 0H3370.4V2383.94H0Z"/></clipPath>
+            </defs>
+            <g clip-path="url(#a)"><g clip-path="url(#b)"><g clip-path="url(#c)">
+            <path transform="matrix(1,0,0,-1,-2677.7442,1576.0136)" stroke="black" stroke-width="4" fill="none" d="M2723.39 2127.93H2657.4"/>
+            <path transform="matrix(1,0,0,-1,-2677.7442,1576.0136)" stroke="black" stroke-width="4" fill="none" d="M2707.09 1528.53V1574.73"/>
+            </g></g></g>
+        </svg>"#).unwrap();
+        let img = render_page(&path, 0, 2.0).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The vertical line runs along x = 29.35 from y = 1.3 to 47.5.
+        assert_eq!(img.pixels[50 * img.size[0] + 59], egui::Color32::BLACK);
+    }
 }

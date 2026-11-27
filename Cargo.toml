@@ -12,6 +12,9 @@ serde_json = "1"
 libc = "0.2"
 rfd = "0.15"
 glob = "0.3"
+# shortcut: pinned to an unreleased commit for the nested-clip fix (linebender/resvg#1238);
+# switch back to a crates.io version once a release newer than 0.50.0 ships.
+resvg = { git = "https://github.com/linebender/resvg", rev = "0a14526bf55d6ea72b6d92487014824405e4d036" }
 
 [[bin]]
 name = "profile"
