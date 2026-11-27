@@ -1,0 +1,75 @@
+# Push a tag like v0.1.0 to build all platforms and publish a GitHub release.
+# "Run workflow" (workflow_dispatch) builds the binaries as artifacts without releasing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Older Ubuntu = older glibc, so the binary runs on more distros.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            name: pdfviewer-linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: pdfviewer-windows-x86_64
+          - os: macos-14
+            target: aarch64-apple-darwin
+            name: pdfviewer-macos-arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            name: pdfviewer-macos-x86_64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # mupdf-sys generates its bindings with bindgen, which needs libclang.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+
+      - run: cargo build --release --locked --bin pdfviewer --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          mkdir dist
+          cd target/${{ matrix.target }}/release
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a "$GITHUB_WORKSPACE/dist/${{ matrix.name }}.zip" pdfviewer.exe
+          else
+            tar -czf "$GITHUB_WORKSPACE/dist/${{ matrix.name }}.tar.gz" pdfviewer
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
