@@ -45,7 +45,7 @@ fn main() {
         let t = Instant::now();
         let matrix = mupdf::Matrix::new_scale(scale, scale);
         let cs = mupdf::Colorspace::device_rgb();
-        let pixmap = page.to_pixmap(&matrix, &cs, 0.0, true).unwrap();
+        let pixmap = page.to_pixmap(&matrix, &cs, false, true).unwrap();
         let render_ms = t.elapsed().as_secs_f64() * 1000.0;
 
         let w = pixmap.width();
@@ -75,7 +75,7 @@ fn main() {
         let scale = viewport_w / (bounds.x1 - bounds.x0);
         let matrix = mupdf::Matrix::new_scale(scale, scale);
         let cs = mupdf::Colorspace::device_rgb();
-        let pixmap = page.to_pixmap(&matrix, &cs, 0.0, true).unwrap();
+        let pixmap = page.to_pixmap(&matrix, &cs, false, true).unwrap();
         let n = pixmap.n() as usize;
         let samples = pixmap.samples();
         let _pixels: Vec<u32> = samples.chunks_exact(n)
@@ -97,7 +97,7 @@ fn main() {
         let scale = viewport_w / (bounds.x1 - bounds.x0);
         let matrix = mupdf::Matrix::new_scale(scale, scale);
         let cs = mupdf::Colorspace::device_rgb();
-        let pixmap = page.to_pixmap(&matrix, &cs, 0.0, true).unwrap();
+        let pixmap = page.to_pixmap(&matrix, &cs, false, true).unwrap();
         let n = pixmap.n() as usize;
         let _pixels: Vec<u32> = pixmap.samples().chunks_exact(n)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], 255]))
@@ -120,7 +120,7 @@ fn main() {
         let cs = mupdf::Colorspace::device_rgb();
 
         let t = Instant::now();
-        let pixmap = page.to_pixmap(&matrix, &cs, 0.0, true).unwrap();
+        let pixmap = page.to_pixmap(&matrix, &cs, false, true).unwrap();
         let render_ms = t.elapsed().as_secs_f64() * 1000.0;
 
         let w = pixmap.width();

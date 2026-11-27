@@ -1354,7 +1354,7 @@ fn render_page(path: &Path, page_num: usize, scale: f32) -> Result<egui::ColorIm
     let matrix = mupdf::Matrix::new_scale(scale, scale);
     let cs = mupdf::Colorspace::device_rgb();
     let pixmap = page
-        .to_pixmap(&matrix, &cs, 0.0, true)
+        .to_pixmap(&matrix, &cs, false, true)
         .map_err(|e| e.to_string())?;
 
     let width = pixmap.width() as usize;
